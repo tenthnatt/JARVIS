@@ -9,6 +9,10 @@ import time
 import subprocess
 import sys
 import signal
+import ipaddress
+import socket
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MethodType
@@ -22,7 +26,7 @@ from discord import app_commands
 BASE_DIR = Path(__file__).resolve().parent
 DICTIONARY_PATH = BASE_DIR / "dictionary.json"
 INDEX_PATH = BASE_DIR / "index.html"
-JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.31")
+JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.32")
 
 # Translation-room configuration. JAVIS translates messages ONLY in channels
 # explicitly enabled with /setroom. The configuration is per Discord guild.
@@ -1592,9 +1596,417 @@ try:
     NOTICE_MAX_INPUT_CHARS = min(6000, max(500, int(os.getenv("NOTICE_MAX_INPUT_CHARS", "3500"))))
 except (TypeError, ValueError):
     NOTICE_MAX_INPUT_CHARS = 3500
+try:
+    # Maximum extracted article text. Reject oversize pages rather than silently
+    # truncating content and incorrectly claiming that the whole page was translated.
+    NOTICE_MAX_PAGE_CHARS = min(30000, max(5000, int(os.getenv("NOTICE_MAX_PAGE_CHARS", "20000"))))
+except (TypeError, ValueError):
+    NOTICE_MAX_PAGE_CHARS = 20000
+try:
+    NOTICE_MAX_PAGE_BYTES = min(4 * 1024 * 1024, max(256 * 1024, int(os.getenv("NOTICE_MAX_PAGE_BYTES", str(2 * 1024 * 1024)))))
+except (TypeError, ValueError):
+    NOTICE_MAX_PAGE_BYTES = 2 * 1024 * 1024
+try:
+    NOTICE_FETCH_TIMEOUT_SECONDS = min(30, max(5, int(os.getenv("NOTICE_FETCH_TIMEOUT_SECONDS", "15"))))
+except (TypeError, ValueError):
+    NOTICE_FETCH_TIMEOUT_SECONDS = 15
+NOTICE_MAX_REDIRECTS = 3
+NOTICE_TRANSLATION_CHUNK_CHARS = 2600
 NOTICE_DISCORD_MESSAGE_LIMIT = 1900
 NOTICE_SEND_SPACING_SECONDS = 1.1
 NOTICE_SEND_LOCK = asyncio.Lock()
+NOTICE_FETCH_LOCK = asyncio.Lock()
+
+
+class NoticePageFetchError(Exception):
+    """Expected, user-safe error while retrieving or extracting a notice page."""
+
+
+class _PublicOnlyResolver(aiohttp.abc.AbstractResolver):
+    """Resolve hosts only to globally routable addresses to block SSRF targets."""
+
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
+        loop = asyncio.get_running_loop()
+        records = await loop.getaddrinfo(
+            host,
+            port,
+            family=family,
+            type=socket.SOCK_STREAM,
+        )
+        if not records:
+            raise OSError("hostname did not resolve")
+
+        resolved = []
+        seen = set()
+        for record_family, _socktype, proto, _canonname, sockaddr in records:
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                address = ipaddress.ip_address(raw_ip)
+            except ValueError as exc:
+                raise OSError("DNS returned an invalid IP address") from exc
+            # Fail closed if ANY address is non-public; do not allow a mixed public/private DNS answer.
+            if not address.is_global:
+                raise OSError("hostname resolved to a non-public IP address")
+            key = (str(address), int(sockaddr[1]), record_family)
+            if key in seen:
+                continue
+            seen.add(key)
+            resolved.append({
+                "hostname": host,
+                "host": str(address),
+                "port": int(sockaddr[1]),
+                "family": record_family,
+                "proto": proto,
+                "flags": 0,
+            })
+        if not resolved:
+            raise OSError("hostname has no usable public IP address")
+        return resolved
+
+    async def close(self) -> None:
+        return None
+
+
+def _validate_notice_url_syntax(raw_url: str) -> str:
+    """Validate and normalize one HTTPS URL before any outbound request."""
+    value = str(raw_url or "").strip()
+    if len(value) > 2048:
+        raise NoticePageFetchError("ลิงก์ยาวเกิน 2,048 ตัวอักษร")
+    if any(ord(char) < 32 for char in value) or any(char.isspace() for char in value):
+        raise NoticePageFetchError("รูปแบบ URL ไม่ถูกต้อง กรุณาส่งลิงก์ HTTPS เพียงลิงก์เดียว")
+    if any(char in value for char in '<>\\"{}|^`'):
+        raise NoticePageFetchError("URL มีอักขระที่ไม่อนุญาต")
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise NoticePageFetchError("รูปแบบ URL หรือหมายเลข Port ไม่ถูกต้อง") from exc
+
+    if parsed.scheme.lower() != "https":
+        raise NoticePageFetchError("รองรับเฉพาะลิงก์ HTTPS เพื่อป้องกันการส่งข้อมูลผ่านการเชื่อมต่อที่ไม่เข้ารหัส")
+    if not hostname or parsed.username is not None or parsed.password is not None:
+        raise NoticePageFetchError("URL ต้องมีชื่อเว็บไซต์และห้ามฝัง username/password ไว้ในลิงก์")
+    if port not in (None, 443):
+        raise NoticePageFetchError("อนุญาตเฉพาะ HTTPS Port 443 เท่านั้น")
+
+    hostname = hostname.rstrip(".").lower()
+    if not hostname or hostname in {"localhost", "metadata", "metadata.google.internal"}:
+        raise NoticePageFetchError("ไม่อนุญาตให้เข้าถึง Host ภายในหรือ localhost")
+    if hostname.endswith((".localhost", ".local", ".internal", ".test", ".invalid", ".onion")):
+        raise NoticePageFetchError("ไม่อนุญาตให้เข้าถึงโดเมนภายในหรือโดเมนพิเศษ")
+    if "." not in hostname:
+        # Public DNS names used by notice pages should be fully-qualified.
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            raise NoticePageFetchError("URL ต้องใช้ชื่อโดเมนสาธารณะที่สมบูรณ์")
+
+    # IP literals are checked here; DNS names are checked again by _PublicOnlyResolver
+    # at connection time, including after each redirect.
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+    if literal is not None and not literal.is_global:
+        raise NoticePageFetchError("ไม่อนุญาตให้เข้าถึง IP Address ที่ไม่ใช่ Public IP")
+
+    path = parsed.path or "/"
+    normalized = urlunsplit(("https", parsed.netloc, path, parsed.query, ""))
+    return normalized
+
+
+class _NoticeHTMLExtractor(HTMLParser):
+    """Extract visible article text and page title without scripts or page chrome."""
+
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    }
+    SKIP_TAGS = {
+        "head", "script", "style", "noscript", "svg", "canvas", "nav", "footer",
+        "aside", "form", "button", "select", "option", "iframe", "object", "template",
+    }
+    BLOCK_TAGS = {
+        "address", "article", "blockquote", "div", "dl", "dt", "dd", "figcaption",
+        "figure", "h1", "h2", "h3", "h4", "h5", "h6", "li", "main", "ol", "p",
+        "pre", "section", "table", "tr", "ul", "br", "hr",
+    }
+    NOISE_RE = re.compile(
+        r"(?:^|[-_\s])(?:nav|menu|footer|sidebar|social|share|related|recommend|"
+        r"advert(?:isement|ising)?|ads?|cookie|banner|modal|popup|breadcrumb|pagination|comment|toolbar|widget)(?:$|[-_\s])",
+        re.IGNORECASE,
+    )
+    CONTENT_RE = re.compile(
+        r"(?:article|content|post|notice|entry|detail|news|main|description|body)",
+        re.IGNORECASE,
+    )
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.body_parts: list[str] = []
+        self.candidates: list[dict] = []
+        self.active_candidates: list[dict] = []
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_parts: list[str] = []
+        self.meta_title = ""
+        self.meta_description = ""
+
+    @staticmethod
+    def _attrs_map(attrs):
+        return {str(key).lower(): str(value or "") for key, value in attrs}
+
+    def _append_visible(self, value: str) -> None:
+        self.body_parts.append(value)
+        for candidate in self.active_candidates:
+            candidate["parts"].append(value)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attr = self._attrs_map(attrs)
+
+        if tag == "meta":
+            key = (attr.get("property") or attr.get("name") or "").lower()
+            content = (attr.get("content") or "").strip()
+            if key in {"og:title", "twitter:title"} and content and not self.meta_title:
+                self.meta_title = content
+            elif key in {"description", "og:description", "twitter:description"} and content and not self.meta_description:
+                self.meta_description = content
+            return
+
+        if tag == "title":
+            self.in_title = True
+            return
+
+        if self.skip_depth:
+            if tag not in self.VOID_TAGS:
+                self.skip_depth += 1
+            return
+
+        classes = attr.get("class", "")
+        element_id = attr.get("id", "")
+        role = attr.get("role", "").lower()
+        aria_hidden = attr.get("aria-hidden", "").lower() == "true"
+        hidden = "hidden" in attr or "inert" in attr
+        style = attr.get("style", "").replace(" ", "").lower()
+        class_id_text = f" {classes} {element_id} "
+        is_noise = bool(self.NOISE_RE.search(class_id_text))
+        if tag in self.SKIP_TAGS or aria_hidden or hidden or is_noise or "display:none" in style or "visibility:hidden" in style:
+            if tag not in self.VOID_TAGS:
+                self.skip_depth = 1
+            return
+
+        if tag in self.BLOCK_TAGS:
+            self._append_visible("\n")
+
+        is_candidate = (
+            tag in {"article", "main"}
+            or role == "main"
+            or bool(self.CONTENT_RE.search(classes + " " + element_id))
+        )
+        if is_candidate and len(self.active_candidates) < 32:
+            candidate = {"tag": tag, "parts": []}
+            self.candidates.append(candidate)
+            self.active_candidates.append(candidate)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "title":
+            self.in_title = False
+            return
+        if self.skip_depth:
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if tag in self.BLOCK_TAGS:
+            self._append_visible("\n")
+        for index in range(len(self.active_candidates) - 1, -1, -1):
+            if self.active_candidates[index]["tag"] == tag:
+                del self.active_candidates[index:]
+                break
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title_parts.append(data)
+            return
+        if self.skip_depth or not data:
+            return
+        self._append_visible(data)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    @staticmethod
+    def _normalize_text(parts) -> str:
+        joined = "".join(parts).replace("\xa0", " ").replace("\u200b", "")
+        joined = re.sub(r"[\t\f\v ]+", " ", joined)
+        lines = []
+        for raw in joined.splitlines():
+            line = raw.strip()
+            if not line:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                continue
+            line = re.sub(r"\s+", " ", line)
+            # Do not deduplicate repeated lines: repeated instructions/dates can
+            # be intentional content in official notices and must be preserved.
+            lines.append(line)
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+    def result(self) -> tuple[str, str, str]:
+        full_text = self._normalize_text(self.body_parts)
+        candidate_texts = [
+            self._normalize_text(candidate["parts"])
+            for candidate in self.candidates
+        ]
+        candidate_texts = [text for text in candidate_texts if len(text) >= 250]
+        # Select the longest meaningful article/main/content region when it holds
+        # a substantial share of visible text; otherwise use all visible body text.
+        best_candidate = max(candidate_texts, key=len, default="")
+        selected = full_text
+        if best_candidate and len(best_candidate) >= max(250, int(len(full_text) * 0.20)):
+            selected = best_candidate
+
+        title = self.meta_title or self._normalize_text(self.title_parts)
+        description = self.meta_description
+        if selected and description and description not in selected:
+            selected = f"{description}\n\n{selected}"
+        return title[:200].strip(), selected, full_text
+
+
+async def _fetch_notice_page(raw_url: str) -> tuple[str, str, str]:
+    """Fetch one public HTTPS page, follow safe redirects, and extract its article."""
+    current_url = _validate_notice_url_syntax(raw_url)
+    timeout = aiohttp.ClientTimeout(
+        total=NOTICE_FETCH_TIMEOUT_SECONDS,
+        connect=min(6, NOTICE_FETCH_TIMEOUT_SECONDS),
+        sock_read=NOTICE_FETCH_TIMEOUT_SECONDS,
+    )
+    resolver = _PublicOnlyResolver()
+    connector = aiohttp.TCPConnector(
+        resolver=resolver,
+        use_dns_cache=False,
+        limit=2,
+        ssl=True,
+    )
+    headers = {
+        "User-Agent": "JARVIS-NoticeReader/1.0 (+https; public article text extraction)",
+        "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.1",
+        "Accept-Language": "en,ko,th;q=0.8",
+    }
+    try:
+        async with aiohttp.ClientSession(
+            connector=connector,
+            timeout=timeout,
+            headers=headers,
+            trust_env=False,
+            auto_decompress=True,
+        ) as session:
+            for redirect_index in range(NOTICE_MAX_REDIRECTS + 1):
+                parsed = urlsplit(current_url)
+                host = parsed.hostname or ""
+                try:
+                    # Preflight DNS check for an early, readable rejection. The
+                    # connector resolver repeats this check at actual connect time.
+                    await resolver.resolve(host, parsed.port or 443, family=socket.AF_UNSPEC)
+                except Exception as exc:
+                    raise NoticePageFetchError("เว็บไซต์มี DNS/IP ที่ไม่ปลอดภัยหรือไม่สามารถค้นหา Public IP ได้") from exc
+
+                async with session.get(
+                    current_url,
+                    allow_redirects=False,
+                    max_redirects=0,
+                ) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location", "").strip()
+                        if not location:
+                            raise NoticePageFetchError(f"เว็บไซต์ตอบ Redirect HTTP {response.status} แต่ไม่มี Location")
+                        if redirect_index >= NOTICE_MAX_REDIRECTS:
+                            raise NoticePageFetchError("เว็บไซต์ Redirect หลายครั้งเกินขีดจำกัด")
+                        current_url = _validate_notice_url_syntax(urljoin(current_url, location))
+                        continue
+
+                    if response.status != 200:
+                        raise NoticePageFetchError(f"เว็บไซต์ตอบกลับ HTTP {response.status}; อาจต้อง Login หรือมีระบบป้องกันบอท")
+
+                    content_type = (response.content_type or "").lower()
+                    if content_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
+                        raise NoticePageFetchError(
+                            f"รูปแบบหน้าเว็บเป็น {content_type or 'unknown'} ไม่ใช่ HTML/Text ที่รองรับ (ยังไม่รองรับ PDF หรือรูปภาพ)"
+                        )
+
+                    declared_length = response.headers.get("Content-Length")
+                    if declared_length:
+                        try:
+                            if int(declared_length) > NOTICE_MAX_PAGE_BYTES:
+                                raise NoticePageFetchError(
+                                    f"หน้าเว็บมีขนาดใหญ่เกินกำหนด ({NOTICE_MAX_PAGE_BYTES // 1024} KB)"
+                                )
+                        except ValueError:
+                            pass
+
+                    body = bytearray()
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        body.extend(chunk)
+                        if len(body) > NOTICE_MAX_PAGE_BYTES:
+                            raise NoticePageFetchError(
+                                f"หน้าเว็บมีขนาดใหญ่เกินกำหนด ({NOTICE_MAX_PAGE_BYTES // 1024} KB)"
+                            )
+                    charset = response.charset or "utf-8"
+                    try:
+                        document = bytes(body).decode(charset, errors="replace")
+                    except LookupError:
+                        document = bytes(body).decode("utf-8", errors="replace")
+                    final_url = current_url
+
+                    if content_type == "text/plain":
+                        title = host
+                        article_text = re.sub(r"\r\n?", "\n", document).strip()
+                    else:
+                        extractor = _NoticeHTMLExtractor()
+                        extractor.feed(document)
+                        extractor.close()
+                        title, article_text, full_text = extractor.result()
+                        if not article_text:
+                            article_text = full_text
+                        title = title or host
+
+                    article_text = re.sub(r"\n{3,}", "\n\n", article_text).strip()
+                    if len(article_text) < 80:
+                        raise NoticePageFetchError(
+                            "อ่านเนื้อหาบทความจากหน้าเว็บไม่ได้ หรือหน้าเว็บสร้างเนื้อหาด้วย JavaScript/ต้องยืนยันตัวตน"
+                        )
+                    if len(article_text) > NOTICE_MAX_PAGE_CHARS:
+                        raise NoticePageFetchError(
+                            f"เนื้อหาที่ดึงได้ยาว {len(article_text):,} ตัวอักษร เกินขีดจำกัด {NOTICE_MAX_PAGE_CHARS:,}; ระบบไม่ตัดเนื้อหาทิ้งเพื่อรักษาความครบถ้วน"
+                        )
+                    log.info(
+                        "JARVIS notice webpage extracted | host=%s | chars=%d | bytes=%d | content_type=%s | redirects=%d",
+                        host, len(article_text), len(body), content_type, redirect_index,
+                    )
+                    return title[:120], article_text, final_url
+
+        raise NoticePageFetchError("ไม่สามารถอ่านเนื้อหาหน้าเว็บได้")
+    except NoticePageFetchError:
+        raise
+    except asyncio.TimeoutError as exc:
+        raise NoticePageFetchError("หมดเวลารอเว็บไซต์ตอบกลับ กรุณาลองใหม่ภายหลัง") from exc
+    except aiohttp.ClientError as exc:
+        log.warning("JARVIS notice webpage request failed safely | host=%s | error=%r", urlsplit(current_url).hostname, exc)
+        raise NoticePageFetchError("เชื่อมต่อหน้าเว็บไม่ได้ เว็บไซต์อาจปฏิเสธคำขอหรือมีระบบป้องกันบอท") from exc
+    except OSError as exc:
+        log.warning("JARVIS notice webpage network resolution failed safely | host=%s | error=%r", urlsplit(current_url).hostname, exc)
+        raise NoticePageFetchError("ไม่สามารถเชื่อมต่อ Public Website ได้อย่างปลอดภัย") from exc
+    finally:
+        # ClientSession owns and closes the connector and resolver.
+        pass
+
+
+def _is_notice_url_input(value: str) -> bool:
+    # Detect any explicit URI scheme so ftp:// or other unsupported schemes are
+    # rejected as links instead of being mistakenly translated as ordinary text.
+    return bool(re.match(r"^[a-z][a-z0-9+.-]*://", str(value or "").strip(), re.IGNORECASE))
 
 
 _NOTICE_IMPORTANCE_TERMS = (
@@ -1670,12 +2082,19 @@ def _take_notice_chunk(text: str, limit: int) -> tuple[str, str]:
     return head, tail
 
 
-def _build_notice_messages(title: str, translated: str) -> list[str]:
+def _build_notice_messages(title: str, translated: str, source_url: str | None = None) -> list[str]:
     safe_title = re.sub(r"[\r\n]+", " ", str(title or "ประกาศ")).strip() or "ประกาศ"
     safe_title = safe_title[:120]
     points = summarize_notice_thai(translated)
     summary = "\n".join(f"• {point}" for point in points) if points else "• ไม่สามารถแยกประเด็นย่อยจากข้อความได้"
-    header = f"📰 **{safe_title}**\n**สรุปสาระสำคัญ**\n{summary}\n\n**คำแปลภาษาไทย**\n"
+    source_line = ""
+    if source_url:
+        parsed_source = urlsplit(source_url)
+        if len(source_url) <= 250:
+            source_line = f"🔗 ต้นฉบับ: <{source_url}>\n"
+        else:
+            source_line = f"🔗 ต้นฉบับ: {parsed_source.hostname or 'เว็บไซต์ต้นทาง'} (URL ยาว)\n"
+    header = f"📰 **{safe_title}**\n{source_line}**สรุปสาระสำคัญ**\n{summary}\n\n**คำแปลภาษาไทย**\n"
     first_limit = max(300, NOTICE_DISCORD_MESSAGE_LIMIT - len(header))
     first_chunk, remainder = _take_notice_chunk(translated, first_limit)
     messages = [header + first_chunk]
@@ -1688,30 +2107,58 @@ def _build_notice_messages(title: str, translated: str) -> list[str]:
     return messages
 
 
+def _split_notice_translation_chunks(text: str, limit: int = NOTICE_TRANSLATION_CHUNK_CHARS) -> list[str]:
+    """Split a long page at paragraph/word boundaries before loading Argos workers."""
+    remaining = str(text or "").strip()
+    chunks: list[str] = []
+    while remaining:
+        chunk, remaining = _take_notice_chunk(remaining, limit)
+        if not chunk:
+            chunk = remaining[:limit]
+            remaining = remaining[len(chunk):].lstrip()
+        if chunk:
+            chunks.append(chunk)
+    return chunks
+
+
 async def _translate_notice_to_thai(source_text: str) -> tuple[str, str]:
-    """Use the existing translation routes: EN→TH, KO→EN→TH, TH passthrough."""
+    """Use existing Argos routes in bounded chunks: EN→TH, KO→EN→TH, TH passthrough."""
     source_language = detect_language(source_text)
     clean_text = strip_language_prefix(source_text).strip()
     if not clean_text:
         raise ValueError("ข้อความประกาศว่างเปล่า")
 
-    # Share the same lock as automatic room translation so only one Argos job
-    # uses the 512 MB worker at a time.
-    async with TRANSLATION_LOCK:
-        if source_language == "th":
-            translated = clean_text
-        elif source_language == "en":
-            translated = await asyncio.to_thread(translate_sync, clean_text, "en", "th")
-        else:
-            english = await asyncio.to_thread(translate_sync, clean_text, "ko", "en")
-            if not english or not english.strip():
-                raise RuntimeError("Korean-to-English translation returned an empty result")
-            translated = await asyncio.to_thread(translate_sync, english, "en", "th")
+    if source_language == "th":
+        return source_language, clean_text
 
-    translated = str(translated or "").strip()
-    if not translated:
+    chunks = _split_notice_translation_chunks(clean_text)
+    translated_chunks: list[str] = []
+    log.info(
+        "JARVIS notice translation started | source=%s | chars=%d | chunks=%d | chunk_limit=%d",
+        source_language, len(clean_text), len(chunks), NOTICE_TRANSLATION_CHUNK_CHARS,
+    )
+
+    # Hold the shared lock for the full page so the 512 MB Argos worker is never
+    # contended by auto-translation while a notice is being translated.
+    async with TRANSLATION_LOCK:
+        for index, chunk in enumerate(chunks, start=1):
+            log.info("JARVIS notice translation chunk | source=%s | chunk=%d/%d | chars=%d", source_language, index, len(chunks), len(chunk))
+            if source_language == "en":
+                translated = await asyncio.to_thread(translate_sync, chunk, "en", "th")
+            else:
+                english = await asyncio.to_thread(translate_sync, chunk, "ko", "en")
+                if not english or not english.strip():
+                    raise RuntimeError(f"Korean-to-English translation returned an empty result in chunk {index}")
+                translated = await asyncio.to_thread(translate_sync, english, "en", "th")
+            translated = str(translated or "").strip()
+            if not translated:
+                raise RuntimeError(f"Thai translation returned an empty result in chunk {index}")
+            translated_chunks.append(translated)
+
+    translated_page = "\n\n".join(translated_chunks).strip()
+    if not translated_page:
         raise RuntimeError("ตัวแปลไม่ส่งผลลัพธ์ภาษาไทยกลับมา")
-    return source_language, translated
+    return source_language, translated_page
 
 
 async def _safe_hivenotice_defer(interaction: discord.Interaction) -> bool:
@@ -1797,9 +2244,9 @@ async def _safe_hivenotice_channel_send(channel: discord.TextChannel, content: s
     return False
 
 
-@bot.tree.command(name="hivenotice", description="วางประกาศเพื่อแปลไทย สรุปประเด็น และส่งไปยังห้องที่เลือก")
+@bot.tree.command(name="hivenotice", description="วางข้อความหรือลิงก์ประกาศ เพื่อแปลไทยและสรุปส่งไปยังห้องที่เลือก")
 @app_commands.describe(
-    notice_text="วางข้อความประกาศที่คัดลอกมา (ไม่เกินขีดจำกัดที่ตั้งไว้)",
+    notice_text="วางข้อความประกาศหรือ URL แบบ HTTPS ของหน้าเว็บ (รับได้อย่างใดอย่างหนึ่ง)",
     channel="เลือกห้องส่งผลลัพธ์ (ไม่เลือก = ห้องที่เรียกคำสั่ง)",
     notice_title="หัวข้อประกาศ (ไม่บังคับ)",
 )
@@ -1809,7 +2256,7 @@ async def hivenotice_command(
     channel: discord.TextChannel = None,
     notice_title: str = None,
 ) -> None:
-    """JARVIS owns the full notice flow; SKYNET is not involved."""
+    """Translate pasted notice text or a public HTTPS webpage; SKYNET is not involved."""
     guild = interaction.guild
     if guild is None:
         await _safe_interaction_message(interaction, "❌ คำสั่งนี้ใช้ได้เฉพาะภายใน Discord Server")
@@ -1820,19 +2267,35 @@ async def hivenotice_command(
         await _safe_interaction_message(interaction, "❌ คำสั่งนี้ต้องมีสิทธิ์ Manage Messages หรือ Administrator")
         return
 
-    source_text = str(notice_text or "").strip()
-    if not source_text:
-        await _safe_interaction_message(interaction, "❌ กรุณาวางข้อความประกาศในช่อง notice_text")
+    source_input = str(notice_text or "").strip()
+    if not source_input:
+        await _safe_interaction_message(interaction, "❌ กรุณาวางข้อความประกาศหรือ URL แบบ HTTPS ในช่อง notice_text")
         return
-    if len(source_text) > NOTICE_MAX_INPUT_CHARS:
+    if len(source_input) > NOTICE_MAX_INPUT_CHARS:
         await _safe_interaction_message(
             interaction,
-            f"❌ ข้อความยาวเกินกำหนด ({len(source_text):,}/{NOTICE_MAX_INPUT_CHARS:,} ตัวอักษร)",
+            f"❌ ข้อความหรือลิงก์ยาวเกินกำหนด ({len(source_input):,}/{NOTICE_MAX_INPUT_CHARS:,} ตัวอักษร)",
         )
         return
     if notice_title and len(notice_title) > 120:
         await _safe_interaction_message(interaction, "❌ หัวข้อประกาศยาวเกิน 120 ตัวอักษร")
         return
+
+    is_url = _is_notice_url_input(source_input)
+    if is_url:
+        try:
+            normalized_url = _validate_notice_url_syntax(source_input)
+        except NoticePageFetchError as exc:
+            await _safe_interaction_message(interaction, f"❌ ลิงก์ไม่ผ่านการตรวจสอบ: {exc}")
+            return
+    else:
+        normalized_url = None
+        if len(source_input) > NOTICE_MAX_INPUT_CHARS:
+            await _safe_interaction_message(
+                interaction,
+                f"❌ ข้อความยาวเกินกำหนด ({len(source_input):,}/{NOTICE_MAX_INPUT_CHARS:,} ตัวอักษร)",
+            )
+            return
 
     target_channel = channel
     if target_channel is None and isinstance(interaction.channel, discord.TextChannel):
@@ -1857,9 +2320,29 @@ async def hivenotice_command(
         log.warning("JARVIS /hivenotice stopped before processing | interaction=%s | no second ACK attempted", interaction.id)
         return
 
+    source_text = source_input
+    resolved_title = str(notice_title or "").strip() or "ประกาศ"
+    source_url = None
+    source_kind = "pasted-text"
     try:
+        if normalized_url:
+            source_kind = "webpage"
+            async with NOTICE_FETCH_LOCK:
+                fetched_title, source_text, source_url = await _fetch_notice_page(normalized_url)
+            if not notice_title:
+                resolved_title = fetched_title or "ประกาศ"
+            log.info(
+                "JARVIS /hivenotice webpage ready | guild=%s | user=%s | host=%s | chars=%d",
+                guild.id, interaction.user.id, urlsplit(source_url).hostname, len(source_text),
+            )
+        else:
+            log.info(
+                "JARVIS /hivenotice pasted text ready | guild=%s | user=%s | chars=%d",
+                guild.id, interaction.user.id, len(source_text),
+            )
+
         source_language, thai_text = await _translate_notice_to_thai(source_text)
-        messages = _build_notice_messages(notice_title or "ประกาศ", thai_text)
+        messages = _build_notice_messages(resolved_title, thai_text, source_url=source_url)
         sent_count = 0
         # Serialize notice batches and pace chunk sends to avoid channel-message bursts.
         async with NOTICE_SEND_LOCK:
@@ -1875,18 +2358,25 @@ async def hivenotice_command(
         elif sent_count:
             status_text = f"⚠️ ส่งประกาศได้บางส่วน {sent_count}/{len(messages)} ข้อความ ไปยัง {target_channel.mention}; หยุดส่งเพื่อป้องกันการลองซ้ำเมื่อ Discord ตอบข้อผิดพลาด"
         else:
-            status_text = "❌ JARVIS แปลข้อความได้ แต่ส่งไปยังห้องปลายทางไม่สำเร็จ กรุณาตรวจสิทธิ์ห้องและ Discord Logs"
+            status_text = "❌ JARVIS แปลเนื้อหาได้ แต่ส่งไปยังห้องปลายทางไม่สำเร็จ กรุณาตรวจสิทธิ์ห้องและ Discord Logs"
 
         log.info(
-            "JARVIS /hivenotice completed | guild=%s | user=%s | channel=%s | source=%s | sent=%d/%d | source_chars=%d | translated_chars=%d",
-            guild.id, interaction.user.id, target_channel.id, source_language,
+            "JARVIS /hivenotice completed | guild=%s | user=%s | channel=%s | source_kind=%s | source=%s | sent=%d/%d | source_chars=%d | translated_chars=%d",
+            guild.id, interaction.user.id, target_channel.id, source_kind, source_language,
             sent_count, len(messages), len(source_text), len(thai_text),
         )
         await _safe_hivenotice_followup(interaction, status_text)
+    except NoticePageFetchError as exc:
+        log.warning(
+            "JARVIS /hivenotice webpage rejected or unavailable | guild=%s | user=%s | url_host=%s | reason=%s",
+            guild.id, interaction.user.id,
+            urlsplit(normalized_url).hostname if normalized_url else "-", str(exc)[:300],
+        )
+        await _safe_hivenotice_followup(interaction, f"❌ อ่านหน้าเว็บไม่สำเร็จ: {exc}")
     except Exception as exc:
         log.exception(
-            "JARVIS /hivenotice processing failed | guild=%s | user=%s | channel=%s | source_chars=%d",
-            guild.id, interaction.user.id, target_channel.id, len(source_text),
+            "JARVIS /hivenotice processing failed | guild=%s | user=%s | channel=%s | source_kind=%s | source_chars=%d",
+            guild.id, interaction.user.id, target_channel.id, source_kind, len(source_text),
         )
         await _safe_hivenotice_followup(
             interaction,
