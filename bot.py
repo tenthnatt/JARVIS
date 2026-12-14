@@ -27,7 +27,7 @@ from discord import app_commands
 BASE_DIR = Path(__file__).resolve().parent
 DICTIONARY_PATH = BASE_DIR / "dictionary.json"
 INDEX_PATH = BASE_DIR / "index.html"
-JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.33")
+JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.34")
 
 # Translation-room configuration. JAVIS translates messages ONLY in channels
 # explicitly enabled with /setroom. The configuration is per Discord guild.
@@ -352,7 +352,8 @@ def strip_language_prefix(text: str) -> str:
 # CTranslate2 tokenizers can alter placeholder text (e.g. JAVISX1QZ). Instead,
 # v1.0.13 splits the message into translatable and non-translatable spans,
 # translates only the language spans, and rejoins the untouched URLs/emoji.
-URL_PATTERN = r"(?:https?://|www\.)[^\s<>]+"
+# Keep sentence punctuation outside the protected URL span so the exact URL remains clickable.
+URL_PATTERN = r"(?:https?://|www\.)[^\s<>]*[^\s.,;:!?<>\)\]\}]"
 CUSTOM_DISCORD_EMOJI_PATTERN = r"<a?:[A-Za-z0-9_]+:\d+>"
 MENTION_PATTERN = r"<@!?\d+>"
 # Common Unicode emoji blocks plus variation selectors / ZWJ / skin tones.
@@ -1589,7 +1590,8 @@ async def _safe_interaction_message(
 
 
 # ---------------------------------------------------------------------------
-# JARVIS /hivenotice — native paste, Thai translation, extractive summary.
+# JARVIS /hivenotice — native paste or webpage, Thai translation.
+# Pasted text is translated only; webpage workflow retains its existing summary.
 # Uses the existing Argos/CTranslate2 worker and TRANSLATION_LOCK; no proxy bot,
 # external translation provider, additional Gateway, or new package is required.
 # ---------------------------------------------------------------------------
@@ -2261,6 +2263,140 @@ def _take_notice_chunk(text: str, limit: int) -> tuple[str, str]:
     return head, tail
 
 
+# Pasted text mode: discard image payload/markup, retain original hyperlinks only.
+_NOTICE_IMAGE_EXTENSION_RE = re.compile(r"\.(?:apng|avif|bmp|gif|jpe?g|png|svg|tiff?|webp)(?:$)", re.IGNORECASE)
+_NOTICE_MARKDOWN_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+['\"][^)]*['\"])?\s*\)",
+    re.IGNORECASE,
+)
+_NOTICE_MARKDOWN_IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\s*\[[^\]]*\]", re.IGNORECASE)
+_NOTICE_MARKDOWN_LINK_RE = re.compile(
+    r"(?<!!)\[([^\]]+)\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+['\"][^)]*['\"])?\s*\)",
+    re.IGNORECASE,
+)
+_NOTICE_HTML_ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a\s*>", re.IGNORECASE | re.DOTALL)
+_NOTICE_HTML_HREF_RE = re.compile(r"\bhref\s*=\s*(['\"])(.*?)\1", re.IGNORECASE | re.DOTALL)
+_NOTICE_RAW_URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>]*[^\s.,;:!?<>\)\]\}]", re.IGNORECASE)
+
+
+def _prepare_pasted_notice_text(raw_text: str) -> tuple[str, int, int]:
+    """Remove image representations, turn text links into their original URL, and retain plain URLs.
+
+    Image alt text and image file URLs are intentionally omitted. For Markdown/HTML
+    hyperlinks, only the href/target is retained so link labels are not translated.
+    The existing translation span splitter protects every remaining URL verbatim.
+    """
+    text = str(raw_text or "")
+    removed_images = 0
+
+    # Remove complete Markdown image constructs before handling normal links.
+    text, count = _NOTICE_MARKDOWN_IMAGE_RE.subn("", text)
+    removed_images += count
+    text, count = _NOTICE_MARKDOWN_IMAGE_REF_RE.subn("", text)
+    removed_images += count
+
+    # Remove HTML media blocks and image tags; do not download or inspect images.
+    for pattern in (
+        r"<picture\b[^>]*>.*?</picture\s*>",
+        r"<video\b[^>]*>.*?</video\s*>",
+        r"<audio\b[^>]*>.*?</audio\s*>",
+        r"<img\b[^>]*>",
+        r"<source\b[^>]*>",
+    ):
+        text, count = re.subn(pattern, "", text, flags=re.IGNORECASE | re.DOTALL)
+        removed_images += count
+
+    # HTML anchors become the original href only, not their translated label.
+    def _html_anchor_to_url(match: re.Match) -> str:
+        href_match = _NOTICE_HTML_HREF_RE.search(match.group(1) or "")
+        if not href_match:
+            return ""
+        return html_lib.unescape(href_match.group(2).strip())
+
+    text = _NOTICE_HTML_ANCHOR_RE.sub(_html_anchor_to_url, text)
+
+    # Markdown links become the destination URL only.
+    def _markdown_link_to_url(match: re.Match) -> str:
+        target = match.group(2) or match.group(3) or ""
+        return html_lib.unescape(target.strip())
+
+    text = _NOTICE_MARKDOWN_LINK_RE.sub(_markdown_link_to_url, text)
+
+    # Resolve reference-style Markdown links and remove their definitions.
+    reference_targets: dict[str, str] = {}
+    definition_re = re.compile(r"(?m)^\s*\[([^\]]+)\]:\s*(?:<([^>]+)>|(\S+))(?:\s+['\"][^\n]*['\"])?\s*$")
+    def _capture_reference(match: re.Match) -> str:
+        key = re.sub(r"\s+", " ", match.group(1)).strip().casefold()
+        reference_targets[key] = html_lib.unescape((match.group(2) or match.group(3) or "").strip())
+        return ""
+    text = definition_re.sub(_capture_reference, text)
+
+    def _replace_reference_link(match: re.Match) -> str:
+        label = re.sub(r"\s+", " ", match.group(2) or match.group(1)).strip().casefold()
+        target = reference_targets.get(label) or reference_targets.get((match.group(1) or "").strip().casefold())
+        return target or match.group(0)
+
+    text = re.sub(r"(?<!!)\[([^\]]+)\]\s*\[([^\]]*)\]", _replace_reference_link, text)
+
+    # Remove any residual HTML tags while keeping visible text. Angle-bracket URLs
+    # are unwrapped first so they are not mistaken for tags.
+    text = re.sub(r"<\s*((?:https?://|www\.)[^>\s]+)\s*>", r"\1", text, flags=re.IGNORECASE)
+    if re.search(r"</?(?:html|body|div|p|span|br|strong|em|ul|ol|li|table|tr|td|th|h[1-6])\b", text, re.IGNORECASE):
+        text = re.sub(r"<[^>]{1,1000}>", " ", text)
+    text = html_lib.unescape(text)
+
+    # Direct image-file URLs are not useful translated text and must not produce
+    # image previews. Normal article hyperlinks remain byte-for-byte unchanged.
+    def _remove_direct_image_url(match: re.Match) -> str:
+        nonlocal removed_images
+        raw_url = match.group(0)
+        punctuation = ""
+        url = raw_url
+        while url and url[-1] in ".,;:!?)]}":
+            punctuation = url[-1] + punctuation
+            url = url[:-1]
+        check_url = url if url.lower().startswith(("http://", "https://")) else "https://" + url
+        try:
+            path = urlsplit(check_url).path
+        except ValueError:
+            path = ""
+        if _NOTICE_IMAGE_EXTENSION_RE.search(path):
+            removed_images += 1
+            return ""
+        return raw_url
+
+    text = _NOTICE_RAW_URL_RE.sub(_remove_direct_image_url, text)
+    text = text.replace("\u200b", "").replace("\xa0", " ")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n[ \t]+", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    preserved_links = len(_NOTICE_RAW_URL_RE.findall(text))
+    return text, removed_images, preserved_links
+
+
+def _build_pasted_translation_messages(title: str, translated: str) -> list[str]:
+    """Build translated-only messages for pasted input; never add a summary or image preview."""
+    body = str(translated or "").strip()
+    if not body:
+        raise ValueError("ไม่พบข้อความภาษาไทยสำหรับส่ง")
+    # Discord angle-bracket URL formatting keeps the original URL clickable while
+    # suppressing rich embeds/thumbnail previews for pasted-text output.
+    body = _NOTICE_RAW_URL_RE.sub(lambda match: f"<{match.group(0)}>", body)
+    safe_title = re.sub(r"[\r\n]+", " ", str(title or "คำแปลภาษาไทย")).strip() or "คำแปลภาษาไทย"
+    safe_title = safe_title[:120]
+    header = f"📝 **{safe_title} — คำแปลภาษาไทย**\n"
+    first_limit = max(300, NOTICE_DISCORD_MESSAGE_LIMIT - len(header))
+    first_chunk, remainder = _take_notice_chunk(body, first_limit)
+    messages = [header + first_chunk]
+    continuation = 1
+    while remainder:
+        marker = f"📝 **คำแปลภาษาไทยต่อ ({continuation})**\n"
+        chunk, remainder = _take_notice_chunk(remainder, NOTICE_DISCORD_MESSAGE_LIMIT - len(marker))
+        messages.append(marker + chunk)
+        continuation += 1
+    return messages
+
+
 def _build_notice_messages(title: str, translated: str, source_url: str | None = None) -> list[str]:
     safe_title = re.sub(r"[\r\n]+", " ", str(title or "ประกาศ")).strip() or "ประกาศ"
     safe_title = safe_title[:120]
@@ -2471,9 +2607,9 @@ async def _safe_hivenotice_channel_send(channel: discord.TextChannel, content: s
     return False
 
 
-@bot.tree.command(name="hivenotice", description="วางข้อความหรือลิงก์ประกาศ เพื่อแปลไทยและสรุปส่งไปยังห้องที่เลือก")
+@bot.tree.command(name="hivenotice", description="วางข้อความเพื่อแปลไทย หรือส่งลิงก์ประกาศไปยังห้องที่เลือก")
 @app_commands.describe(
-    notice_text="วางข้อความประกาศหรือ URL แบบ HTTPS ของหน้าเว็บ (รับได้อย่างใดอย่างหนึ่ง)",
+    notice_text="วางข้อความเพื่อแปลไทยโดยไม่สรุป หรือ URL แบบ HTTPS ของหน้าเว็บ",
     channel="เลือกห้องส่งผลลัพธ์ (ไม่เลือก = ห้องที่เรียกคำสั่ง)",
     notice_title="หัวข้อประกาศ (ไม่บังคับ)",
 )
@@ -2523,6 +2659,13 @@ async def hivenotice_command(
                 f"❌ ข้อความยาวเกินกำหนด ({len(source_input):,}/{NOTICE_MAX_INPUT_CHARS:,} ตัวอักษร)",
             )
             return
+        pasted_text, pasted_images_removed, pasted_links_preserved = _prepare_pasted_notice_text(source_input)
+        if not pasted_text:
+            await _safe_interaction_message(
+                interaction,
+                "❌ ไม่พบข้อความที่แปลได้หลังข้ามรูปภาพแล้ว กรุณาวางข้อความหรือแนบลิงก์ข้อความต้นฉบับ",
+            )
+            return
 
     target_channel = channel
     if target_channel is None and isinstance(interaction.channel, discord.TextChannel):
@@ -2563,13 +2706,19 @@ async def hivenotice_command(
                 guild.id, interaction.user.id, urlsplit(source_url).hostname, len(source_text),
             )
         else:
+            source_text = pasted_text
             log.info(
-                "JARVIS /hivenotice pasted text ready | guild=%s | user=%s | chars=%d",
-                guild.id, interaction.user.id, len(source_text),
+                "JARVIS /hivenotice pasted text ready | guild=%s | user=%s | chars=%d | images_skipped=%d | links_preserved=%d | summary=disabled",
+                guild.id, interaction.user.id, len(source_text), pasted_images_removed, pasted_links_preserved,
             )
 
         source_language, thai_text = await _translate_notice_to_thai(source_text)
-        messages = _build_notice_messages(resolved_title, thai_text, source_url=source_url)
+        if source_kind == "webpage":
+            # Keep the existing webpage translation/summary presentation unchanged.
+            messages = _build_notice_messages(resolved_title, thai_text, source_url=source_url)
+        else:
+            # Pasted text is translation-only; retain original links and do not summarize.
+            messages = _build_pasted_translation_messages(resolved_title, thai_text)
         sent_count = 0
         # Serialize notice batches and pace chunk sends to avoid channel-message bursts.
         async with NOTICE_SEND_LOCK:
@@ -2581,7 +2730,10 @@ async def hivenotice_command(
                 sent_count += 1
 
         if sent_count == len(messages):
-            status_text = f"✅ JARVIS แปลและสรุปประกาศแล้ว ส่งไปยัง {target_channel.mention} เรียบร้อย ({sent_count} ข้อความ)"
+            if source_kind == "webpage":
+                status_text = f"✅ JARVIS แปลและสรุปประกาศแล้ว ส่งไปยัง {target_channel.mention} เรียบร้อย ({sent_count} ข้อความ)"
+            else:
+                status_text = f"✅ JARVIS แปลข้อความเป็นภาษาไทยแล้ว (ไม่มีสรุป) ส่งไปยัง {target_channel.mention} เรียบร้อย ({sent_count} ข้อความ)"
         elif sent_count:
             status_text = f"⚠️ ส่งประกาศได้บางส่วน {sent_count}/{len(messages)} ข้อความ ไปยัง {target_channel.mention}; หยุดส่งเพื่อป้องกันการลองซ้ำเมื่อ Discord ตอบข้อผิดพลาด"
         else:
@@ -2616,7 +2768,7 @@ async def hivenotice_command(
         )
         await _safe_hivenotice_followup(
             interaction,
-            "❌ แปลหรือสรุปประกาศไม่สำเร็จ กรุณาตรวจว่า Argos models ติดตั้งครบและดู Render Logs",
+            "❌ ประมวลผลหรือแปลเนื้อหาไม่สำเร็จ กรุณาตรวจว่า Argos models ติดตั้งครบและดู Render Logs",
         )
 
 
