@@ -22,7 +22,7 @@ from discord import app_commands
 BASE_DIR = Path(__file__).resolve().parent
 DICTIONARY_PATH = BASE_DIR / "dictionary.json"
 INDEX_PATH = BASE_DIR / "index.html"
-JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.30")
+JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.31")
 
 # Translation-room configuration. JAVIS translates messages ONLY in channels
 # explicitly enabled with /setroom. The configuration is per Discord guild.
@@ -1484,7 +1484,7 @@ async def _sync_translation_room_commands_once() -> None:
             # might exist on the same Discord application. The following global sync
             # deletes the stale global copies that caused each command to appear twice
             # when the guild-scoped copies were added.
-            for command_name in ("setroom", "delroom", "roomlist"):
+            for command_name in ("setroom", "delroom", "roomlist", "hivenotice"):
                 bot.tree.remove_command(command_name, guild=None, type=discord.AppCommandType.chat_input)
             await bot.tree.sync()
             TRANSLATION_ROOM_COMMAND_SYNC_STATE = "synced_guild_global_javis_commands_cleared"
@@ -1581,6 +1581,317 @@ async def _safe_interaction_message(
     except Exception as exc:
         log.warning("Discord room-management interaction failed safely | %r", exc)
     return False
+
+
+# ---------------------------------------------------------------------------
+# JARVIS /hivenotice — native paste, Thai translation, extractive summary.
+# Uses the existing Argos/CTranslate2 worker and TRANSLATION_LOCK; no proxy bot,
+# external translation provider, additional Gateway, or new package is required.
+# ---------------------------------------------------------------------------
+try:
+    NOTICE_MAX_INPUT_CHARS = min(6000, max(500, int(os.getenv("NOTICE_MAX_INPUT_CHARS", "3500"))))
+except (TypeError, ValueError):
+    NOTICE_MAX_INPUT_CHARS = 3500
+NOTICE_DISCORD_MESSAGE_LIMIT = 1900
+NOTICE_SEND_SPACING_SECONDS = 1.1
+NOTICE_SEND_LOCK = asyncio.Lock()
+
+
+_NOTICE_IMPORTANCE_TERMS = (
+    "ประกาศ", "กำหนดการ", "วันที่", "เวลา", "ช่วงเวลา", "เริ่ม", "สิ้นสุด",
+    "ปิดปรับปรุง", "บำรุงรักษา", "อัปเดต", "อัพเดท", "เซิร์ฟเวอร์", "กิจกรรม",
+    "รางวัล", "ของรางวัล", "โบนัส", "ชดเชย", "สิทธิ์", "เงื่อนไข", "เข้าร่วม",
+    "เปิดให้", "ปิดให้", "ระยะเวลา", "กำหนด", "เวอร์ชัน", "ดาวน์โหลด",
+)
+
+
+def _notice_sentences(text: str) -> list[str]:
+    """Split a translated notice into readable sentence/bullet candidates."""
+    candidates: list[str] = []
+    for raw_line in re.split(r"[\r\n]+", str(text or "")):
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^\s*(?:[-*•▪◦‣]+|\d+[.)、])\s*", "", line).strip()
+        if not line:
+            continue
+        parts = re.split(r"(?<=[.!?。！？])\s+", line)
+        for part in parts:
+            clean = re.sub(r"\s+", " ", part).strip(" \t-•*")
+            if clean:
+                candidates.append(clean)
+    if len(candidates) == 1 and len(candidates[0]) > 300:
+        # Notices copied as a single paragraph often use semicolons or separators.
+        split_parts = [x.strip() for x in re.split(r"\s*[;；|]\s*", candidates[0]) if x.strip()]
+        if len(split_parts) > 1:
+            candidates = split_parts
+    return candidates
+
+
+def summarize_notice_thai(text: str, max_points: int = 4) -> list[str]:
+    """Extract high-signal sentences without inventing facts or using an LLM."""
+    sentences = _notice_sentences(text)
+    if not sentences:
+        return [str(text or "").strip()[:240]] if str(text or "").strip() else []
+
+    def score(item: tuple[int, str]) -> tuple[float, int]:
+        index, sentence = item
+        lowered = sentence.casefold()
+        value = min(len(sentence) / 90.0, 2.2)
+        value += sum(2.5 for term in _NOTICE_IMPORTANCE_TERMS if term.casefold() in lowered)
+        if re.search(r"\d", sentence):
+            value += 2.0
+        if re.search(r"\d{1,2}[:.]\d{2}|\d{1,2}[/-]\d{1,2}|\d{4}", sentence):
+            value += 2.0
+        if any(term in lowered for term in ("ต้อง", "จำเป็น", "กรุณา", "ไม่สามารถ", "จะได้รับ", "รับรางวัล")):
+            value += 1.5
+        return value, -index
+
+    selected = sorted(sorted(enumerate(sentences), key=score, reverse=True)[:max_points], key=lambda row: row[0])
+    points = []
+    for _index, sentence in selected:
+        sentence = sentence.strip()
+        if len(sentence) > 260:
+            sentence = sentence[:257].rstrip() + "..."
+        if sentence and sentence not in points:
+            points.append(sentence)
+    return points
+
+
+def _take_notice_chunk(text: str, limit: int) -> tuple[str, str]:
+    """Take a Discord-sized prefix, preferring paragraph/word boundaries."""
+    if len(text) <= limit:
+        return text, ""
+    cut = max(text.rfind("\n", 0, limit), text.rfind(" ", 0, limit))
+    if cut < int(limit * 0.55):
+        cut = limit
+    head = text[:cut].rstrip()
+    tail = text[cut:].lstrip()
+    return head, tail
+
+
+def _build_notice_messages(title: str, translated: str) -> list[str]:
+    safe_title = re.sub(r"[\r\n]+", " ", str(title or "ประกาศ")).strip() or "ประกาศ"
+    safe_title = safe_title[:120]
+    points = summarize_notice_thai(translated)
+    summary = "\n".join(f"• {point}" for point in points) if points else "• ไม่สามารถแยกประเด็นย่อยจากข้อความได้"
+    header = f"📰 **{safe_title}**\n**สรุปสาระสำคัญ**\n{summary}\n\n**คำแปลภาษาไทย**\n"
+    first_limit = max(300, NOTICE_DISCORD_MESSAGE_LIMIT - len(header))
+    first_chunk, remainder = _take_notice_chunk(translated, first_limit)
+    messages = [header + first_chunk]
+    continuation = 1
+    while remainder:
+        marker = f"📰 **{safe_title} — คำแปลต่อ ({continuation})**\n"
+        chunk, remainder = _take_notice_chunk(remainder, NOTICE_DISCORD_MESSAGE_LIMIT - len(marker))
+        messages.append(marker + chunk)
+        continuation += 1
+    return messages
+
+
+async def _translate_notice_to_thai(source_text: str) -> tuple[str, str]:
+    """Use the existing translation routes: EN→TH, KO→EN→TH, TH passthrough."""
+    source_language = detect_language(source_text)
+    clean_text = strip_language_prefix(source_text).strip()
+    if not clean_text:
+        raise ValueError("ข้อความประกาศว่างเปล่า")
+
+    # Share the same lock as automatic room translation so only one Argos job
+    # uses the 512 MB worker at a time.
+    async with TRANSLATION_LOCK:
+        if source_language == "th":
+            translated = clean_text
+        elif source_language == "en":
+            translated = await asyncio.to_thread(translate_sync, clean_text, "en", "th")
+        else:
+            english = await asyncio.to_thread(translate_sync, clean_text, "ko", "en")
+            if not english or not english.strip():
+                raise RuntimeError("Korean-to-English translation returned an empty result")
+            translated = await asyncio.to_thread(translate_sync, english, "en", "th")
+
+    translated = str(translated or "").strip()
+    if not translated:
+        raise RuntimeError("ตัวแปลไม่ส่งผลลัพธ์ภาษาไทยกลับมา")
+    return source_language, translated
+
+
+async def _safe_hivenotice_defer(interaction: discord.Interaction) -> bool:
+    """Acknowledge the interaction once before starting a potentially long translation."""
+    if interaction.response.is_done():
+        return False
+    remaining = _discord_outbound_block_remaining()
+    if _discord_http_quarantined() or remaining > 0:
+        log.warning("JARVIS /hivenotice defer skipped during Discord REST quarantine | remaining=%.1fs", remaining)
+        return False
+    try:
+        token = DISCORD_REQUEST_CONTEXT.set("hivenotice:interaction-defer")
+        try:
+            await asyncio.wait_for(interaction.response.defer(ephemeral=True, thinking=True), timeout=5)
+        finally:
+            DISCORD_REQUEST_CONTEXT.reset(token)
+        return True
+    except asyncio.TimeoutError:
+        log.warning("JARVIS /hivenotice interaction defer timed out | no retry HTTP request will be sent")
+    except discord.HTTPException as exc:
+        if getattr(exc, "status", None) == 429:
+            _record_discord_outbound_429(exc, context="hivenotice:interaction-defer")
+        else:
+            log.warning("JARVIS /hivenotice defer failed | status=%s", getattr(exc, "status", None))
+    except Exception as exc:
+        log.warning("JARVIS /hivenotice defer failed safely | %r", exc)
+    return False
+
+
+async def _safe_hivenotice_followup(interaction: discord.Interaction, content: str) -> bool:
+    """Send a single ephemeral completion message without retrying Discord HTTP."""
+    remaining = _discord_outbound_block_remaining()
+    if _discord_http_quarantined() or remaining > 0:
+        log.warning("JARVIS /hivenotice followup skipped during Discord REST quarantine | remaining=%.1fs", remaining)
+        return False
+    try:
+        token = DISCORD_REQUEST_CONTEXT.set("hivenotice:interaction-followup")
+        try:
+            await asyncio.wait_for(
+                interaction.followup.send(content, ephemeral=True, allowed_mentions=ALLOWED_MENTIONS),
+                timeout=15,
+            )
+        finally:
+            DISCORD_REQUEST_CONTEXT.reset(token)
+        return True
+    except asyncio.TimeoutError:
+        log.warning("JARVIS /hivenotice followup timed out | no retry HTTP request will be sent")
+    except discord.HTTPException as exc:
+        if getattr(exc, "status", None) == 429:
+            _record_discord_outbound_429(exc, context="hivenotice:interaction-followup")
+        else:
+            log.warning("JARVIS /hivenotice followup failed | status=%s", getattr(exc, "status", None))
+    except Exception as exc:
+        log.warning("JARVIS /hivenotice followup failed safely | %r", exc)
+    return False
+
+
+async def _safe_hivenotice_channel_send(channel: discord.TextChannel, content: str) -> bool:
+    """Single-attempt send to the selected channel; a 429 arms the existing quarantine."""
+    remaining = _discord_outbound_block_remaining()
+    if _discord_http_quarantined() or remaining > 0:
+        log.warning("JARVIS /hivenotice channel send skipped during Discord REST quarantine | remaining=%.1fs", remaining)
+        return False
+    try:
+        token = DISCORD_REQUEST_CONTEXT.set("hivenotice:channel-send")
+        try:
+            await asyncio.wait_for(
+                channel.send(content, allowed_mentions=ALLOWED_MENTIONS),
+                timeout=20,
+            )
+        finally:
+            DISCORD_REQUEST_CONTEXT.reset(token)
+        return True
+    except asyncio.TimeoutError:
+        log.warning("JARVIS /hivenotice channel send timed out | channel=%s | no retry HTTP request will be sent", getattr(channel, "id", "?"))
+    except discord.HTTPException as exc:
+        if getattr(exc, "status", None) == 429:
+            _record_discord_outbound_429(exc, context="hivenotice:channel-send")
+        else:
+            log.warning("JARVIS /hivenotice channel send failed | channel=%s | status=%s", getattr(channel, "id", "?"), getattr(exc, "status", None))
+    except Exception as exc:
+        log.warning("JARVIS /hivenotice channel send failed safely | channel=%s | %r", getattr(channel, "id", "?"), exc)
+    return False
+
+
+@bot.tree.command(name="hivenotice", description="วางประกาศเพื่อแปลไทย สรุปประเด็น และส่งไปยังห้องที่เลือก")
+@app_commands.describe(
+    notice_text="วางข้อความประกาศที่คัดลอกมา (ไม่เกินขีดจำกัดที่ตั้งไว้)",
+    channel="เลือกห้องส่งผลลัพธ์ (ไม่เลือก = ห้องที่เรียกคำสั่ง)",
+    notice_title="หัวข้อประกาศ (ไม่บังคับ)",
+)
+async def hivenotice_command(
+    interaction: discord.Interaction,
+    notice_text: str,
+    channel: discord.TextChannel = None,
+    notice_title: str = None,
+) -> None:
+    """JARVIS owns the full notice flow; SKYNET is not involved."""
+    guild = interaction.guild
+    if guild is None:
+        await _safe_interaction_message(interaction, "❌ คำสั่งนี้ใช้ได้เฉพาะภายใน Discord Server")
+        return
+
+    user_permissions = getattr(interaction.user, "guild_permissions", None)
+    if not (getattr(user_permissions, "manage_messages", False) or getattr(user_permissions, "administrator", False)):
+        await _safe_interaction_message(interaction, "❌ คำสั่งนี้ต้องมีสิทธิ์ Manage Messages หรือ Administrator")
+        return
+
+    source_text = str(notice_text or "").strip()
+    if not source_text:
+        await _safe_interaction_message(interaction, "❌ กรุณาวางข้อความประกาศในช่อง notice_text")
+        return
+    if len(source_text) > NOTICE_MAX_INPUT_CHARS:
+        await _safe_interaction_message(
+            interaction,
+            f"❌ ข้อความยาวเกินกำหนด ({len(source_text):,}/{NOTICE_MAX_INPUT_CHARS:,} ตัวอักษร)",
+        )
+        return
+    if notice_title and len(notice_title) > 120:
+        await _safe_interaction_message(interaction, "❌ หัวข้อประกาศยาวเกิน 120 ตัวอักษร")
+        return
+
+    target_channel = channel
+    if target_channel is None and isinstance(interaction.channel, discord.TextChannel):
+        target_channel = interaction.channel
+    if target_channel is None:
+        await _safe_interaction_message(interaction, "❌ กรุณาเลือกห้องในช่อง channel หรือเรียกคำสั่งจากห้อง Text ที่ต้องการ")
+        return
+    if getattr(getattr(target_channel, "guild", None), "id", None) != guild.id:
+        await _safe_interaction_message(interaction, "❌ ห้องปลายทางต้องอยู่ในเซิร์ฟเวอร์เดียวกับที่เรียกใช้คำสั่ง")
+        return
+
+    bot_member = getattr(guild, "me", None)
+    if bot_member is None:
+        await _safe_interaction_message(interaction, "❌ ตรวจสอบสิทธิ์ของ JARVIS ในห้องปลายทางไม่ได้")
+        return
+    channel_permissions = target_channel.permissions_for(bot_member)
+    if not getattr(channel_permissions, "view_channel", False) or not getattr(channel_permissions, "send_messages", False):
+        await _safe_interaction_message(interaction, "❌ JARVIS ต้องมีสิทธิ์ View Channel และ Send Messages ในห้องปลายทาง")
+        return
+
+    if not await _safe_hivenotice_defer(interaction):
+        log.warning("JARVIS /hivenotice stopped before processing | interaction=%s | no second ACK attempted", interaction.id)
+        return
+
+    try:
+        source_language, thai_text = await _translate_notice_to_thai(source_text)
+        messages = _build_notice_messages(notice_title or "ประกาศ", thai_text)
+        sent_count = 0
+        # Serialize notice batches and pace chunk sends to avoid channel-message bursts.
+        async with NOTICE_SEND_LOCK:
+            for message_index, message_content in enumerate(messages):
+                if message_index:
+                    await asyncio.sleep(NOTICE_SEND_SPACING_SECONDS)
+                if not await _safe_hivenotice_channel_send(target_channel, message_content):
+                    break
+                sent_count += 1
+
+        if sent_count == len(messages):
+            status_text = f"✅ JARVIS แปลและสรุปประกาศแล้ว ส่งไปยัง {target_channel.mention} เรียบร้อย ({sent_count} ข้อความ)"
+        elif sent_count:
+            status_text = f"⚠️ ส่งประกาศได้บางส่วน {sent_count}/{len(messages)} ข้อความ ไปยัง {target_channel.mention}; หยุดส่งเพื่อป้องกันการลองซ้ำเมื่อ Discord ตอบข้อผิดพลาด"
+        else:
+            status_text = "❌ JARVIS แปลข้อความได้ แต่ส่งไปยังห้องปลายทางไม่สำเร็จ กรุณาตรวจสิทธิ์ห้องและ Discord Logs"
+
+        log.info(
+            "JARVIS /hivenotice completed | guild=%s | user=%s | channel=%s | source=%s | sent=%d/%d | source_chars=%d | translated_chars=%d",
+            guild.id, interaction.user.id, target_channel.id, source_language,
+            sent_count, len(messages), len(source_text), len(thai_text),
+        )
+        await _safe_hivenotice_followup(interaction, status_text)
+    except Exception as exc:
+        log.exception(
+            "JARVIS /hivenotice processing failed | guild=%s | user=%s | channel=%s | source_chars=%d",
+            guild.id, interaction.user.id, target_channel.id, len(source_text),
+        )
+        await _safe_hivenotice_followup(
+            interaction,
+            "❌ แปลหรือสรุปประกาศไม่สำเร็จ กรุณาตรวจว่า Argos models ติดตั้งครบและดู Render Logs",
+        )
 
 
 @bot.tree.command(name="setroom", description="กำหนดห้องที่ JAVIS จะอ่านข้อความและแปล")
