@@ -11,6 +11,7 @@ import sys
 import signal
 import ipaddress
 import socket
+import html as html_lib
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from datetime import datetime, timedelta, timezone
@@ -26,7 +27,7 @@ from discord import app_commands
 BASE_DIR = Path(__file__).resolve().parent
 DICTIONARY_PATH = BASE_DIR / "dictionary.json"
 INDEX_PATH = BASE_DIR / "index.html"
-JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.32")
+JAVIS_VERSION = os.getenv("JAVIS_VERSION", "1.0.33")
 
 # Translation-room configuration. JAVIS translates messages ONLY in channels
 # explicitly enabled with /setroom. The configuration is per Discord guild.
@@ -1616,10 +1617,37 @@ NOTICE_DISCORD_MESSAGE_LIMIT = 1900
 NOTICE_SEND_SPACING_SECONDS = 1.1
 NOTICE_SEND_LOCK = asyncio.Lock()
 NOTICE_FETCH_LOCK = asyncio.Lock()
+try:
+    NOTICE_TRANSLATION_MIN_OUTPUT_RATIO = min(
+        0.35, max(0.05, float(os.getenv("NOTICE_TRANSLATION_MIN_OUTPUT_RATIO", "0.12")))
+    )
+except (TypeError, ValueError):
+    NOTICE_TRANSLATION_MIN_OUTPUT_RATIO = 0.12
+NOTICE_TRANSLATION_RATIO_CHECK_MIN_SOURCE_CHARS = 500
+
+# Only strong, user-visible challenge phrases are treated as CAPTCHA/anti-bot.
+# Generic words such as "security" or "verification" alone are deliberately
+# insufficient to avoid rejecting legitimate notices that discuss security.
+NOTICE_CHALLENGE_PATTERNS = (
+    (r"please\s+select\s+the\s+checkbox.{0,100}(?:security|verification)", "security-checkbox"),
+    (r"(?:security|verification).{0,100}please\s+select\s+the\s+checkbox", "security-checkbox"),
+    (r"please\s+(?:complete|solve)\s+(?:the\s+)?(?:captcha|recaptcha|hcaptcha)", "captcha"),
+    (r"verify\s+you\s+are\s+(?:human|not\s+a\s+robot)", "human-verification"),
+    (r"checking\s+your\s+browser\s+before\s+accessing", "browser-challenge"),
+    (r"보안\s*절차.{0,80}체크박스.{0,40}(?:선택|체크)", "korean-security-checkbox"),
+    (r"보안\s*확인.{0,80}(?:체크박스|캡차|인증)", "korean-security-verification"),
+    (r"로봇이\s*아닙니다.{0,80}(?:확인|선택|체크)", "korean-human-verification"),
+    (r"กรุณาเลือก.{0,80}(?:ช่อง|กล่อง).{0,50}(?:ความปลอดภัย|ยืนยันตัวตน)", "thai-security-checkbox"),
+    (r"ยืนยันว่า.{0,80}(?:ไม่ใช่หุ่นยนต์|เป็นมนุษย์)", "thai-human-verification"),
+)
 
 
 class NoticePageFetchError(Exception):
     """Expected, user-safe error while retrieving or extracting a notice page."""
+
+
+class NoticeTranslationQualityError(Exception):
+    """Raised when the translation output is suspiciously shorter than its source."""
 
 
 class _PublicOnlyResolver(aiohttp.abc.AbstractResolver):
@@ -1750,6 +1778,10 @@ class _NoticeHTMLExtractor(HTMLParser):
         self.skip_depth = 0
         self.in_title = False
         self.title_parts: list[str] = []
+        self.heading_depth = 0
+        self.current_heading_level = 0
+        self.current_heading_parts: list[str] = []
+        self.heading_candidates: dict[int, list[str]] = {1: [], 2: [], 3: []}
         self.meta_title = ""
         self.meta_description = ""
 
@@ -1787,6 +1819,8 @@ class _NoticeHTMLExtractor(HTMLParser):
         classes = attr.get("class", "")
         element_id = attr.get("id", "")
         role = attr.get("role", "").lower()
+        itemprop = attr.get("itemprop", "").lower()
+        data_testid = attr.get("data-testid", "").lower()
         aria_hidden = attr.get("aria-hidden", "").lower() == "true"
         hidden = "hidden" in attr or "inert" in attr
         style = attr.get("style", "").replace(" ", "").lower()
@@ -1797,6 +1831,11 @@ class _NoticeHTMLExtractor(HTMLParser):
                 self.skip_depth = 1
             return
 
+        if tag in {"h1", "h2", "h3"}:
+            self.heading_depth += 1
+            self.current_heading_level = int(tag[1])
+            self.current_heading_parts = []
+
         if tag in self.BLOCK_TAGS:
             self._append_visible("\n")
 
@@ -1804,6 +1843,8 @@ class _NoticeHTMLExtractor(HTMLParser):
             tag in {"article", "main"}
             or role == "main"
             or bool(self.CONTENT_RE.search(classes + " " + element_id))
+            or itemprop in {"articlebody", "maincontentofpage", "text"}
+            or bool(self.CONTENT_RE.search(data_testid))
         )
         if is_candidate and len(self.active_candidates) < 32:
             candidate = {"tag": tag, "parts": []}
@@ -1818,6 +1859,14 @@ class _NoticeHTMLExtractor(HTMLParser):
         if self.skip_depth:
             self.skip_depth = max(0, self.skip_depth - 1)
             return
+        if tag in {"h1", "h2", "h3"}:
+            if self.current_heading_level:
+                heading_value = self._normalize_text(self.current_heading_parts)
+                if heading_value:
+                    self.heading_candidates[self.current_heading_level].append(heading_value)
+            self.heading_depth = max(0, self.heading_depth - 1)
+            self.current_heading_level = 0
+            self.current_heading_parts = []
         if tag in self.BLOCK_TAGS:
             self._append_visible("\n")
         for index in range(len(self.active_candidates) - 1, -1, -1):
@@ -1831,6 +1880,8 @@ class _NoticeHTMLExtractor(HTMLParser):
             return
         if self.skip_depth or not data:
             return
+        if self.heading_depth:
+            self.current_heading_parts.append(data)
         self._append_visible(data)
 
     def handle_startendtag(self, tag, attrs):
@@ -1860,19 +1911,107 @@ class _NoticeHTMLExtractor(HTMLParser):
             self._normalize_text(candidate["parts"])
             for candidate in self.candidates
         ]
-        candidate_texts = [text for text in candidate_texts if len(text) >= 250]
-        # Select the longest meaningful article/main/content region when it holds
-        # a substantial share of visible text; otherwise use all visible body text.
+        candidate_texts = [text for text in candidate_texts if len(text) >= 80]
+        # Prefer an explicit article/main/content region. Keep the selected
+        # candidate diagnostics so Hive pages can fail closed instead of using
+        # a short navigation/security shell as if it were the notice body.
         best_candidate = max(candidate_texts, key=len, default="")
+        self.candidate_count = len(candidate_texts)
+        self.best_candidate_chars = len(best_candidate)
+        self.full_text_chars = len(full_text)
+        self.extraction_strategy = "article-region" if best_candidate else "visible-body"
         selected = full_text
-        if best_candidate and len(best_candidate) >= max(250, int(len(full_text) * 0.20)):
+        if best_candidate and len(best_candidate) >= max(120, int(len(full_text) * 0.20)):
             selected = best_candidate
+        else:
+            self.extraction_strategy = "visible-body"
 
-        title = self.meta_title or self._normalize_text(self.title_parts)
+        heading_title = next(
+            (items[0] for level in (1, 2, 3) if (items := self.heading_candidates[level])),
+            "",
+        )
+        title = heading_title or self.meta_title or self._normalize_text(self.title_parts)
         description = self.meta_description
         if selected and description and description not in selected:
             selected = f"{description}\n\n{selected}"
         return title[:200].strip(), selected, full_text
+
+
+
+def _extract_notice_jsonld(document: str) -> tuple[str, str]:
+    """Read articleBody/headline from static JSON-LD only; never execute scripts."""
+    candidates: list[tuple[int, str, str]] = []
+    script_pattern = re.compile(
+        r'<script\b(?=[^>]*\btype\s*=\s*["\']application/ld\+json["\'])[^>]*>(.*?)</script\s*>',
+        re.IGNORECASE | re.DOTALL,
+    )
+
+    def visit(node) -> None:
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+            return
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("@type", "")
+        if isinstance(node_type, list):
+            node_types = {str(value).casefold() for value in node_type}
+        else:
+            node_types = {str(node_type).casefold()}
+        body = node.get("articleBody")
+        headline = node.get("headline") or node.get("name") or ""
+        if isinstance(body, str):
+            clean_body = re.sub(r"<[^>]{1,300}>", " ", html_lib.unescape(body))
+            clean_body = re.sub(r"\s+", " ", clean_body).strip()
+            if len(clean_body) >= 80 and (not node_types or any("article" in item or item in {"webpage", "creativework"} for item in node_types)):
+                candidates.append((len(clean_body), str(headline or "").strip(), clean_body))
+        for key in ("@graph", "mainEntity", "mainEntityOfPage", "hasPart", "subjectOf"):
+            if key in node:
+                visit(node[key])
+
+    for match in script_pattern.finditer(document or ""):
+        raw_json = html_lib.unescape(match.group(1)).strip()
+        if not raw_json:
+            continue
+        try:
+            payload = json.loads(raw_json)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        visit(payload)
+
+    if not candidates:
+        return "", ""
+    _length, title, body = max(candidates, key=lambda row: row[0])
+    return title[:200].strip(), body
+
+
+def _detect_notice_challenge(document: str, visible_text: str) -> str | None:
+    """Detect an explicit CAPTCHA/anti-bot response without attempting to bypass it."""
+    visible = html_lib.unescape(str(visible_text or ""))
+    raw = html_lib.unescape(str(document or ""))
+    # Strong phrases in visible page text are decisive. Raw HTML can also hold
+    # the text in encoded form, but avoid matching generic script names alone.
+    for pattern, label in NOTICE_CHALLENGE_PATTERNS:
+        regex = re.compile(pattern, re.IGNORECASE | re.DOTALL)
+        if regex.search(visible):
+            return label
+
+    visible_lower = re.sub(r"\s+", " ", visible).casefold()
+    generic_challenge_text = any(phrase in visible_lower for phrase in (
+        "please select the checkbox", "security procedures", "보안 확인", "체크박스", "captcha", "recaptcha", "hcaptcha",
+    ))
+    raw_lower = raw.casefold()
+    challenge_markup = any(marker in raw_lower for marker in (
+        "cf-chl-", "challenge-platform", "cf-turnstile", "hcaptcha", "g-recaptcha",
+    ))
+    if generic_challenge_text and challenge_markup:
+        return "challenge-widget"
+    return None
+
+
+def _is_hive_notice_host(host: str) -> bool:
+    clean = str(host or "").strip().lower().rstrip(".")
+    return clean == "withhive.com" or clean.endswith(".withhive.com")
 
 
 async def _fetch_notice_page(raw_url: str) -> tuple[str, str, str]:
@@ -1960,6 +2099,10 @@ async def _fetch_notice_page(raw_url: str) -> tuple[str, str, str]:
                         document = bytes(body).decode("utf-8", errors="replace")
                     final_url = current_url
 
+                    parser_strategy = "plain-text"
+                    candidate_count = 0
+                    candidate_chars = 0
+                    full_text = ""
                     if content_type == "text/plain":
                         title = host
                         article_text = re.sub(r"\r\n?", "\n", document).strip()
@@ -1968,22 +2111,58 @@ async def _fetch_notice_page(raw_url: str) -> tuple[str, str, str]:
                         extractor.feed(document)
                         extractor.close()
                         title, article_text, full_text = extractor.result()
-                        if not article_text:
-                            article_text = full_text
+                        parser_strategy = extractor.extraction_strategy
+                        candidate_count = extractor.candidate_count
+                        candidate_chars = extractor.best_candidate_chars
+
+                        # Static JSON-LD articleBody can contain the full notice even
+                        # when the visible HTML parser cannot identify its container.
+                        jsonld_title, jsonld_body = _extract_notice_jsonld(document)
+                        if jsonld_body and len(jsonld_body) > len(article_text):
+                            title = jsonld_title or title
+                            article_text = jsonld_body
+                            parser_strategy = "jsonld-articleBody"
+
                         title = title or host
 
                     article_text = re.sub(r"\n{3,}", "\n\n", article_text).strip()
+                    challenge_visible_text = (
+                        article_text
+                        if parser_strategy in {"article-region", "jsonld-articleBody"}
+                        else (full_text or article_text)
+                    )
+                    challenge_kind = _detect_notice_challenge(document, challenge_visible_text)
+                    if challenge_kind:
+                        log.warning(
+                            "JARVIS notice anti-bot challenge detected | host=%s | challenge=%s | visible_chars=%d | html_bytes=%d",
+                            host, challenge_kind, len(full_text or article_text), len(body),
+                        )
+                        raise NoticePageFetchError(
+                            "เว็บไซต์แสดง CAPTCHA หรือหน้าตรวจสอบความปลอดภัยแทนเนื้อหาประกาศ JARVIS จะไม่ข้ามระบบยืนยันตัวตน กรุณาวางข้อความประกาศแทน"
+                        )
+
                     if len(article_text) < 80:
                         raise NoticePageFetchError(
                             "อ่านเนื้อหาบทความจากหน้าเว็บไม่ได้ หรือหน้าเว็บสร้างเนื้อหาด้วย JavaScript/ต้องยืนยันตัวตน"
                         )
+
+                    if _is_hive_notice_host(host) and parser_strategy not in {"article-region", "jsonld-articleBody"}:
+                        log.warning(
+                            "JARVIS Hive notice page shell rejected | host=%s | strategy=%s | visible_chars=%d | candidate_count=%d | candidate_chars=%d | html_bytes=%d",
+                            host, parser_strategy, len(full_text), candidate_count, candidate_chars, len(body),
+                        )
+                        raise NoticePageFetchError(
+                            "หน้า Hive ที่ได้รับมีเพียงโครงหน้าเว็บ/เมนู ไม่พบส่วนบทความที่ระบุได้อย่างชัดเจน อาจเป็นหน้า JavaScript หรือระบบป้องกันบอท กรุณาลองใหม่หรือวางข้อความประกาศ"
+                        )
+
                     if len(article_text) > NOTICE_MAX_PAGE_CHARS:
                         raise NoticePageFetchError(
                             f"เนื้อหาที่ดึงได้ยาว {len(article_text):,} ตัวอักษร เกินขีดจำกัด {NOTICE_MAX_PAGE_CHARS:,}; ระบบไม่ตัดเนื้อหาทิ้งเพื่อรักษาความครบถ้วน"
                         )
                     log.info(
-                        "JARVIS notice webpage extracted | host=%s | chars=%d | bytes=%d | content_type=%s | redirects=%d",
-                        host, len(article_text), len(body), content_type, redirect_index,
+                        "JARVIS notice webpage extracted | host=%s | chars=%d | visible_chars=%d | candidate_count=%d | candidate_chars=%d | parser=%s | title_chars=%d | bytes=%d | content_type=%s | redirects=%d",
+                        host, len(article_text), len(full_text), candidate_count, candidate_chars,
+                        parser_strategy, len(title), len(body), content_type, redirect_index,
                     )
                     return title[:120], article_text, final_url
 
@@ -2122,42 +2301,90 @@ def _split_notice_translation_chunks(text: str, limit: int = NOTICE_TRANSLATION_
 
 
 async def _translate_notice_to_thai(source_text: str) -> tuple[str, str]:
-    """Use existing Argos routes in bounded chunks: EN→TH, KO→EN→TH, TH passthrough."""
+    """Translate every bounded chunk and reject suspiciously incomplete output."""
     source_language = detect_language(source_text)
     clean_text = strip_language_prefix(source_text).strip()
     if not clean_text:
         raise ValueError("ข้อความประกาศว่างเปล่า")
 
     if source_language == "th":
+        log.info(
+            "JARVIS notice translation bypass | source=th | source_chars=%d | translated_chars=%d | chunks=0",
+            len(clean_text), len(clean_text),
+        )
         return source_language, clean_text
 
     chunks = _split_notice_translation_chunks(clean_text)
+    if not chunks:
+        raise ValueError("ไม่พบข้อความสำหรับแปลหลังแบ่ง Chunk")
     translated_chunks: list[str] = []
+    total_source_chars = 0
+    total_translated_chars = 0
     log.info(
-        "JARVIS notice translation started | source=%s | chars=%d | chunks=%d | chunk_limit=%d",
+        "JARVIS notice translation started | source=%s | chars=%d | chunks=%d | chunk_limit=%d | min_output_ratio=%.3f",
         source_language, len(clean_text), len(chunks), NOTICE_TRANSLATION_CHUNK_CHARS,
+        NOTICE_TRANSLATION_MIN_OUTPUT_RATIO,
     )
 
     # Hold the shared lock for the full page so the 512 MB Argos worker is never
     # contended by auto-translation while a notice is being translated.
     async with TRANSLATION_LOCK:
         for index, chunk in enumerate(chunks, start=1):
-            log.info("JARVIS notice translation chunk | source=%s | chunk=%d/%d | chars=%d", source_language, index, len(chunks), len(chunk))
+            log.info(
+                "JARVIS notice translation chunk start | source=%s | chunk=%d/%d | source_chars=%d",
+                source_language, index, len(chunks), len(chunk),
+            )
             if source_language == "en":
                 translated = await asyncio.to_thread(translate_sync, chunk, "en", "th")
             else:
                 english = await asyncio.to_thread(translate_sync, chunk, "ko", "en")
                 if not english or not english.strip():
                     raise RuntimeError(f"Korean-to-English translation returned an empty result in chunk {index}")
+                log.info(
+                    "JARVIS notice translation pivot | chunk=%d/%d | korean_chars=%d | english_chars=%d",
+                    index, len(chunks), len(chunk), len(english),
+                )
                 translated = await asyncio.to_thread(translate_sync, english, "en", "th")
             translated = str(translated or "").strip()
             if not translated:
                 raise RuntimeError(f"Thai translation returned an empty result in chunk {index}")
+
+            output_ratio = len(translated) / max(1, len(chunk))
+            if (
+                len(chunk) >= NOTICE_TRANSLATION_RATIO_CHECK_MIN_SOURCE_CHARS
+                and output_ratio < NOTICE_TRANSLATION_MIN_OUTPUT_RATIO
+            ):
+                log.error(
+                    "JARVIS notice translation quality rejected | source=%s | chunk=%d/%d | source_chars=%d | translated_chars=%d | output_ratio=%.4f | minimum_ratio=%.4f",
+                    source_language, index, len(chunks), len(chunk), len(translated),
+                    output_ratio, NOTICE_TRANSLATION_MIN_OUTPUT_RATIO,
+                )
+                raise NoticeTranslationQualityError(
+                    f"ผลแปล Chunk {index}/{len(chunks)} สั้นผิดปกติ ({len(translated):,}/{len(chunk):,} ตัวอักษร) ระบบหยุดก่อนเผยแพร่เพื่อป้องกันคำแปลไม่ครบ"
+                )
+
             translated_chunks.append(translated)
+            total_source_chars += len(chunk)
+            total_translated_chars += len(translated)
+            log.info(
+                "JARVIS notice translation chunk complete | source=%s | chunk=%d/%d | source_chars=%d | translated_chars=%d | output_ratio=%.4f | status=ok",
+                source_language, index, len(chunks), len(chunk), len(translated), output_ratio,
+            )
+
+    if len(translated_chunks) != len(chunks):
+        raise NoticeTranslationQualityError(
+            f"แปลสำเร็จเพียง {len(translated_chunks)}/{len(chunks)} Chunk; ไม่เผยแพร่ผลลัพธ์บางส่วน"
+        )
 
     translated_page = "\n\n".join(translated_chunks).strip()
     if not translated_page:
         raise RuntimeError("ตัวแปลไม่ส่งผลลัพธ์ภาษาไทยกลับมา")
+    total_ratio = total_translated_chars / max(1, total_source_chars)
+    log.info(
+        "JARVIS notice translation verified | source=%s | chunks_complete=%d/%d | source_chars=%d | translated_chars=%d | output_ratio=%.4f",
+        source_language, len(translated_chunks), len(chunks), total_source_chars,
+        total_translated_chars, total_ratio,
+    )
     return source_language, translated_page
 
 
@@ -2373,6 +2600,15 @@ async def hivenotice_command(
             urlsplit(normalized_url).hostname if normalized_url else "-", str(exc)[:300],
         )
         await _safe_hivenotice_followup(interaction, f"❌ อ่านหน้าเว็บไม่สำเร็จ: {exc}")
+    except NoticeTranslationQualityError as exc:
+        log.error(
+            "JARVIS /hivenotice translation quality failure | guild=%s | user=%s | source_kind=%s | source_chars=%d | reason=%s | no channel message sent",
+            guild.id, interaction.user.id, source_kind, len(source_text), str(exc)[:300],
+        )
+        await _safe_hivenotice_followup(
+            interaction,
+            f"❌ {exc}\nไม่มีการส่งคำแปลบางส่วนไปยังห้อง Discord กรุณาลองใหม่หรือวางข้อความประกาศโดยตรง",
+        )
     except Exception as exc:
         log.exception(
             "JARVIS /hivenotice processing failed | guild=%s | user=%s | channel=%s | source_kind=%s | source_chars=%d",
